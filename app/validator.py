@@ -214,7 +214,9 @@ def validate_event(
         raise ValidationError("UNKNOWN_TYPE")
 
     ts = parse_dhaka_ts(ts_raw)
-    parse_dhaka_ts(received_at_raw)
+    rec_ts = parse_dhaka_ts(received_at_raw)
+    if rec_ts < ts:
+        raise ValidationError("INVALID_FIELD")
 
     # 3. Session existence
     if etype != "SESSION_START" and session_id not in known_sessions:

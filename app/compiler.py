@@ -16,7 +16,24 @@ from google.genai import types
 
 from app.evaluator import CompiledRule, CompiledRuleset, eval_condition
 from app.features import ALL_KNOWN_KEYWORDS, FEATURE_SPECS
-from app.validator import is_strict_int
+from app.validator import (
+    VALID_AGE_BANDS,
+    VALID_ENTRY_MODES,
+    VALID_EVENT_TYPES,
+    VALID_RAILS,
+    VALID_SEGMENTS,
+    VALID_VERDICTS,
+    is_strict_int,
+)
+
+_ENUM_FACT_VALUES: dict[str, frozenset[str]] = {
+    "event.rail": VALID_RAILS,
+    "event.customer.segment": VALID_SEGMENTS,
+    "event.customer.age_band": VALID_AGE_BANDS,
+    "event.entry_mode": VALID_ENTRY_MODES,
+    "event.verdict": VALID_VERDICTS,
+    "event.type": VALID_EVENT_TYPES,
+}
 
 
 class CompilationError(Exception):
@@ -175,12 +192,12 @@ def extract_outcome_regex(rule_text: str) -> dict[str, Any]:
     unquoted, _ = strip_quoted_strings(rule_text)
     out: dict[str, Any] = {}
 
-    # Decision: spec §1.7 guarantees "approve it", "hold it", "decline it"
+    # Decision: spec §1.7 guarantees "approve it", "hold it", "decline it" (allow "this"/"the" variants too)
     dec_hits: set[str] = set()
     for pat, val in (
-        (r"\bapprove\s+it\b", "APPROVE"),
-        (r"\bhold\s+it\b", "HOLD"),
-        (r"\bdecline\s+it\b", "DECLINE"),
+        (r"\bapprove\s+(?:it|this|the)\b", "APPROVE"),
+        (r"\bhold\s+(?:it|this|the)\b", "HOLD"),
+        (r"\bdecline\s+(?:it|this|the)\b", "DECLINE"),
     ):
         if re.search(pat, unquoted, re.I):
             dec_hits.add(val)
@@ -244,7 +261,9 @@ def _walk_condition(
     depth: int,
     errors: list[str],
     facts_used: list[str],
+    ops_used: list[str],
     str_values: list[str],
+    leaf_nodes: list[dict[str, Any]],
 ) -> None:
     if depth > 5:
         errors.append(f"Condition nesting depth exceeded 5 (depth={depth}).")
@@ -259,7 +278,7 @@ def _walk_condition(
             errors.append("'all' condition must have only key 'all' with a list value.")
             return
         for c in cond["all"]:
-            _walk_condition(c, depth + 1, errors, facts_used, str_values)
+            _walk_condition(c, depth + 1, errors, facts_used, ops_used, str_values, leaf_nodes)
         return
 
     if "any" in cond:
@@ -267,14 +286,14 @@ def _walk_condition(
             errors.append("'any' condition must have only key 'any' with a list value.")
             return
         for c in cond["any"]:
-            _walk_condition(c, depth + 1, errors, facts_used, str_values)
+            _walk_condition(c, depth + 1, errors, facts_used, ops_used, str_values, leaf_nodes)
         return
 
     if "not" in cond:
         if keys != {"not"}:
             errors.append("'not' condition must have only key 'not'.")
             return
-        _walk_condition(cond["not"], depth + 1, errors, facts_used, str_values)
+        _walk_condition(cond["not"], depth + 1, errors, facts_used, ops_used, str_values, leaf_nodes)
         return
 
     # Leaf node
@@ -297,6 +316,8 @@ def _walk_condition(
     if op not in VALID_OPS:
         errors.append(f"Invalid operator '{op}' on fact '{fact}'.")
         return
+    ops_used.append(op)
+    leaf_nodes.append(cond)
 
     if op in ("gt", "gte", "lt", "lte"):
         if not is_strict_int(val):
@@ -343,11 +364,14 @@ def verify_compiled_rule(spec: dict[str, Any], rule_text: str) -> list[str]:
         errors.append(f"'stop' must be boolean, got {stop!r}")
 
     facts_used: list[str] = []
+    ops_used: list[str] = []
     str_values: list[str] = []
+    leaf_nodes: list[dict[str, Any]] = []
     if isinstance(when, dict):
-        _walk_condition(when, 1, errors, facts_used, str_values)
+        _walk_condition(when, 1, errors, facts_used, ops_used, str_values, leaf_nodes)
 
     unquoted, quoted = strip_quoted_strings(rule_text)
+    unquoted_low = unquoted.lower()
     unquoted_nums = set(re.findall(r"\b\d+\b", unquoted))
 
     # 1. Window-number cross-check: any windowed feature f.*_{N}m MUST have N in unquoted text
@@ -368,6 +392,45 @@ def verify_compiled_rule(spec: dict[str, Any], rule_text: str) -> list[str]:
             errors.append(
                 f"Quoted literal \"{q}\" from rule text is missing or altered in AST string values {str_values!r}."
             )
+
+    # 3. Include-current vs exclude-current swap catcher for confusing pairs
+    says_incl = bool(re.search(r"\bincluding\s+(?:this|the\s+current)\b|\bthis\s+event\s+also\s+counts\b", unquoted_low))
+    says_excl = bool(re.search(r"\bnot\s+counting\s+this\b|\bdoes\s+not\s+count\b|\bexcluding\s+this\b", unquoted_low))
+    if says_incl and not says_excl:
+        if "f.payers_60m" in facts_used:
+            errors.append("Rule says current event is included, so use 'f.senders_to_cp_60m' instead of 'f.payers_60m'.")
+        if "f.out_sum_30m" in facts_used:
+            errors.append("Rule says current event is included, so use 'f.out_sum_30m_inc' instead of 'f.out_sum_30m'.")
+    if says_excl and not says_incl:
+        if "f.senders_to_cp_60m" in facts_used:
+            errors.append("Rule says current event is excluded, so use 'f.payers_60m' instead of 'f.senders_to_cp_60m'.")
+        if "f.out_sum_30m_inc" in facts_used:
+            errors.append("Rule says current event is excluded, so use 'f.out_sum_30m' instead of 'f.out_sum_30m_inc'.")
+
+    # 4. Enum casing/value catcher (skipped when text explicitly specifies a type mismatch)
+    has_type_mismatch_phrase = "the number " in unquoted_low or "the string " in unquoted_low
+    if not has_type_mismatch_phrase:
+        for leaf in leaf_nodes:
+            f = leaf["fact"]
+            op = leaf["op"]
+            val = leaf.get("value")
+            allowed = _ENUM_FACT_VALUES.get(f)
+            if allowed is None:
+                continue
+            if op in ("eq", "neq") and isinstance(val, str) and val not in allowed:
+                errors.append(f"Enum fact '{f}' has invalid value {val!r}; must be one of {sorted(allowed)}.")
+            elif op in ("in", "not_in") and isinstance(val, list):
+                for elem in val:
+                    if isinstance(elem, str) and elem not in allowed:
+                        errors.append(f"Enum fact '{f}' list contains invalid value {elem!r}; must be one of {sorted(allowed)}.")
+
+    # 5. neq vs not_in catcher
+    has_none_of = "is none of" in unquoted_low
+    has_neq_phrase = "is not equal to" in unquoted_low or "is something other than" in unquoted_low
+    if has_none_of and not has_neq_phrase and "neq" in ops_used and "not_in" not in ops_used:
+        errors.append("Rule text says 'is none of', which MUST use operator 'not_in' (not 'neq').")
+    if has_neq_phrase and not has_none_of and "not_in" in ops_used and "neq" not in ops_used:
+        errors.append("Rule text says 'is not equal to' / 'is something other than', which MUST use operator 'neq' (not 'not_in').")
 
     return errors
 
