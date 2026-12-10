@@ -212,8 +212,8 @@ def extract_outcome_regex(rule_text: str) -> dict[str, Any]:
     if len(reason_hits) == 1:
         out["reason"] = next(iter(reason_hits))
 
-    # Freeze (only on DECLINE rules; check broader phrasing so we never falsely zero out a valid freeze)
-    has_freeze = bool(re.search(r"\bfreez(?:e|ing)\b|\bfrozen\b", unquoted, re.I))
+    # Freeze (only on DECLINE rules; require "account" so condition text like "frozen" never false-triggers)
+    has_freeze = bool(re.search(r"\bfreez(?:e|ing)\s+(?:the\s+|their\s+|this\s+)?account\b", unquoted, re.I))
     out["freeze"] = has_freeze
 
     # Stop
@@ -263,6 +263,7 @@ def _walk_condition(
     facts_used: list[str],
     ops_used: list[str],
     str_values: list[str],
+    ci_str_values: list[str],
     leaf_nodes: list[dict[str, Any]],
 ) -> None:
     if depth > 5:
@@ -278,7 +279,7 @@ def _walk_condition(
             errors.append("'all' condition must have only key 'all' with a list value.")
             return
         for c in cond["all"]:
-            _walk_condition(c, depth + 1, errors, facts_used, ops_used, str_values, leaf_nodes)
+            _walk_condition(c, depth + 1, errors, facts_used, ops_used, str_values, ci_str_values, leaf_nodes)
         return
 
     if "any" in cond:
@@ -286,14 +287,14 @@ def _walk_condition(
             errors.append("'any' condition must have only key 'any' with a list value.")
             return
         for c in cond["any"]:
-            _walk_condition(c, depth + 1, errors, facts_used, ops_used, str_values, leaf_nodes)
+            _walk_condition(c, depth + 1, errors, facts_used, ops_used, str_values, ci_str_values, leaf_nodes)
         return
 
     if "not" in cond:
         if keys != {"not"}:
             errors.append("'not' condition must have only key 'not'.")
             return
-        _walk_condition(cond["not"], depth + 1, errors, facts_used, ops_used, str_values, leaf_nodes)
+        _walk_condition(cond["not"], depth + 1, errors, facts_used, ops_used, str_values, ci_str_values, leaf_nodes)
         return
 
     # Leaf node
@@ -333,7 +334,7 @@ def _walk_condition(
         if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
             errors.append(f"Operator 'contains_any' on '{fact}' requires list of strings, got {val!r}.")
         else:
-            str_values.extend(val)
+            ci_str_values.extend(val)
     elif op in ("eq", "neq"):
         if isinstance(val, str):
             str_values.append(val)
@@ -366,9 +367,10 @@ def verify_compiled_rule(spec: dict[str, Any], rule_text: str) -> list[str]:
     facts_used: list[str] = []
     ops_used: list[str] = []
     str_values: list[str] = []
+    ci_str_values: list[str] = []
     leaf_nodes: list[dict[str, Any]] = []
     if isinstance(when, dict):
-        _walk_condition(when, 1, errors, facts_used, ops_used, str_values, leaf_nodes)
+        _walk_condition(when, 1, errors, facts_used, ops_used, str_values, ci_str_values, leaf_nodes)
 
     unquoted, quoted = strip_quoted_strings(rule_text)
     unquoted_low = unquoted.lower()
@@ -385,13 +387,27 @@ def verify_compiled_rule(spec: dict[str, Any], rule_text: str) -> list[str]:
                     f"If the text asks for an unsupported window, emit 'unknown.<slug>' instead."
                 )
 
-    # 2. All quoted strings from rule_text must appear in AST string values (NFC-normalized check)
+    # 2. All quoted strings from rule_text must appear in AST string values
+    # Exact NFC match for eq/neq/in/not_in; case-insensitive NFC match for contains_any
     str_set_nfc = {unicodedata.normalize("NFC", s) for s in str_values}
+    ci_set_nfc = {unicodedata.normalize("NFC", s).lower() for s in ci_str_values}
     for q in quoted:
-        if unicodedata.normalize("NFC", q) not in str_set_nfc:
+        q_nfc = unicodedata.normalize("NFC", q)
+        if q_nfc not in str_set_nfc and q_nfc.lower() not in ci_set_nfc:
             errors.append(
-                f"Quoted literal \"{q}\" from rule text is missing or altered in AST string values {str_values!r}."
+                f"Quoted literal \"{q}\" from rule text is missing or altered in AST string values."
             )
+
+    # 3. counterparty.is_new vs event.counterparty.first_seen guard
+    if (
+        ("never paid before" in unquoted_low or "new payee" in unquoted_low)
+        and "event.counterparty.first_seen" in facts_used
+        and "counterparty.is_new" not in facts_used
+    ):
+        errors.append(
+            "Rule text refers to a payee never paid before / new payee: MUST use built-in fact "
+            "'counterparty.is_new' (eq true/false), NOT 'event.counterparty.first_seen'."
+        )
 
     # 3. Include-current vs exclude-current swap catcher for confusing pairs
     says_incl = bool(re.search(r"\bincluding\s+(?:this|the\s+current)\b|\bthis\s+event\s+also\s+counts\b", unquoted_low))
@@ -563,7 +579,7 @@ event.type, event.amount, event.account_id, event.customer.id, event.customer.se
 - txn.hour: Dhaka hour 0-23 when event happened
 - txn.geo_is_home: whether geo equals customer.home_geo (boolean)
 - txn.amount_pct_of_monthly_avg: floor(amount * 100 / max(1, avg_monthly_out))
-- counterparty.is_new: whether transfer is to a payee never paid before (first_seen is null) (boolean)
+- counterparty.is_new: whether transfer is to a payee never paid before (first_seen is null) (boolean). ALWAYS use counterparty.is_new (NOT event.counterparty.first_seen is_missing) when text says "payee they have never paid before" / "new payee"!
 - counterparty.first_seen_days: days ago (Dhaka calendar) customer first paid this payee
 - counterparty.confirmed_fraud: whether analysts confirmed this payee as a fraudster (boolean)
 - counterparty.mins_since_beneficiary_add: full minutes since customer last added this payee as beneficiary
@@ -653,6 +669,7 @@ class GeminiRuleCompiler:
         self.cache_path = Path(cache_path) if cache_path is not None else Path(default_cache)
         self.max_concurrency = max_concurrency
         self._semaphores: dict[int, asyncio.Semaphore] = {}
+        self._in_flight: dict[tuple[int, str], asyncio.Task[dict[str, Any]]] = {}
         self._cache: dict[str, dict[str, Any]] = self._load_cache()
 
     def _get_semaphore(self) -> asyncio.Semaphore:
@@ -719,6 +736,21 @@ class GeminiRuleCompiler:
         if cached is not None:
             return cached
 
+        # Single-flight deduplication across concurrent sessions sharing the same rule text
+        flight_key = (id(asyncio.get_running_loop()), key)
+        existing_task = self._in_flight.get(flight_key)
+        if existing_task is not None:
+            return await asyncio.shield(existing_task)
+
+        task = asyncio.create_task(self._compile_single_rule_text_uncached(rule_text, key))
+        self._in_flight[flight_key] = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if self._in_flight.get(flight_key) is task:
+                self._in_flight.pop(flight_key, None)
+
+    async def _compile_single_rule_text_uncached(self, rule_text: str, key: str) -> dict[str, Any]:
         user_prompt = f"Compile this bank fraud rule text into the exact JSON AST:\n\n{rule_text}"
         complex_rule = is_complex_rule_text(rule_text)
 

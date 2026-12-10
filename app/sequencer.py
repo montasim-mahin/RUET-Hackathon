@@ -181,13 +181,15 @@ class SessionManager:
         task = session.active_compile_task
         if task is None:
             return
-        session.active_compile_task = None
         try:
-            compiled = await task
+            compiled = await asyncio.wait_for(asyncio.shield(task), timeout=6.0)
             session.ledger.ruleset = compiled
-        except CompilationError:
-            # Keep previous (or empty default) ruleset on permanent failure
+            session.active_compile_task = None
+        except asyncio.TimeoutError:
+            # Never exceed 8s HTTP timeout; keep task running for subsequent events
             pass
+        except CompilationError:
+            session.active_compile_task = None
 
     async def _compile_with_budget(
         self, session: SessionState, raw_ruleset: dict[str, Any]
