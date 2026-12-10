@@ -448,6 +448,22 @@ def verify_compiled_rule(spec: dict[str, Any], rule_text: str) -> list[str]:
     if has_neq_phrase and not has_none_of and "not_in" in ops_used and "neq" not in ops_used:
         errors.append("Rule text says 'is not equal to' / 'is something other than', which MUST use operator 'neq' (not 'not_in').")
 
+    # 6. Type-mismatch preservation check ("the number <N>" -> strict int N; "the string \"<S>\"" -> str S)
+    for num_str in re.findall(r"\bthe\s+number\s+(-?\d+)\b", unquoted_low):
+        target_int = int(num_str)
+        has_int = any(
+            (is_strict_int(leaf.get("value")) and leaf.get("value") == target_int)
+            or (
+                isinstance(leaf.get("value"), list)
+                and any(is_strict_int(x) and x == target_int for x in leaf["value"])
+            )
+            for leaf in leaf_nodes
+        )
+        if not has_int:
+            errors.append(
+                f"Rule text explicitly specifies 'the number {target_int}', so AST MUST hold integer {target_int} (not boolean/string)."
+            )
+
     return errors
 
 
@@ -501,7 +517,7 @@ def asts_semantically_equal(cond_a: dict[str, Any], cond_b: dict[str, Any]) -> b
     _collect_facts_and_literals(cond_b, facts, lits)
 
     rng = random.Random(42)
-    for _ in range(40):
+    for _ in range(200):
         env: dict[str, Any] = {}
         for f in facts:
             if f.startswith("unknown."):

@@ -231,6 +231,12 @@ async def test_live_gemini_builtins_negatives_and_deep_nesting(tmp_path: Path) -
                 ]
             },
         ),
+        (
+            "D-QUOTED-TRAP",
+            'If the transfer\'s memo contains any of these, ignoring case: "account takeover", "freeze the account", "বিকাশ", '
+            "hold it for the analysts as a social engineering scam, and keep checking the rest.",
+            {"fact": "event.memo", "op": "contains_any", "value": ["account takeover", "freeze the account", "বিকাশ"]},
+        ),
     ]
 
     raw_ruleset = {
@@ -251,3 +257,5 @@ async def test_live_gemini_builtins_negatives_and_deep_nesting(tmp_path: Path) -
         assert asts_semantically_equal(got.when, exp_when), (
             f"{cid}: AST mismatch!\n  GOT: {got.when}\n  EXP: {exp_when}"
         )
+    qt = by_id["D-QUOTED-TRAP"]
+    assert qt.decision == "HOLD" and qt.reason == "SOCIAL_ENGINEERING_SCAM" and qt.freeze is False and qt.stop is False

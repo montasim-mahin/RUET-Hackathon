@@ -309,3 +309,118 @@ async def test_extended_validation_matrix() -> None:
             },
         )
         assert r.status_code == 400 and r.json() == {"error": "INVALID_FIELD"}
+
+
+@pytest.mark.asyncio
+async def test_duplicate_session_start_does_not_wipe_state() -> None:
+    app = create_app(StubRuleCompiler())
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        start_ev = _start("S-DUPSTART", [])
+        r1 = await client.post("/decide", json=start_ev)
+        assert r1.status_code == 200
+
+        # Spend 5000 -> balance becomes 45000
+        r2 = await client.post(
+            "/decide",
+            json={
+                "session_id": "S-DUPSTART",
+                "seq": 2,
+                "type": "BILL_PAY",
+                "ts": "2026-12-10T22:01:00+06:00",
+                "received_at": "2026-12-10T22:01:00+06:00",
+                "customer": _cust(),
+                "account_id": "A-1",
+                "amount": 5000,
+                "biller_category": "GAS",
+            },
+        )
+        assert r2.json()["balance_after"] == 45000
+
+        # Duplicate SESSION_START with different received_at -> returns cached ACK, does NOT reset balance!
+        dup_start = dict(start_ev, received_at="2026-12-10T22:05:00+06:00")
+        r_dup = await client.post("/decide", json=dup_start)
+        assert r_dup.status_code == 200 and r_dup.json() == r1.json()
+
+        # Mutated SESSION_START -> 409 PAYLOAD_MISMATCH
+        bad_start = dict(start_ev, config=dict(start_ev["config"], hold_capacity_per_hour=99))
+        r_bad = await client.post("/decide", json=bad_start)
+        assert r_bad.status_code == 409 and r_bad.json() == {"error": "PAYLOAD_MISMATCH"}
+
+        # Spend another 5000 -> balance MUST be 40000 (not 45000!)
+        r3 = await client.post(
+            "/decide",
+            json={
+                "session_id": "S-DUPSTART",
+                "seq": 3,
+                "type": "BILL_PAY",
+                "ts": "2026-12-10T22:02:00+06:00",
+                "received_at": "2026-12-10T22:02:00+06:00",
+                "customer": _cust(),
+                "account_id": "A-1",
+                "amount": 5000,
+                "biller_category": "GAS",
+            },
+        )
+        assert r3.json()["balance_after"] == 40000
+
+
+@pytest.mark.asyncio
+async def test_empty_string_memo_is_present_vs_null() -> None:
+    rules = [
+        {
+            "id": "R-EMPTY-MEMO",
+            "priority": 10,
+            "enabled": True,
+            "text": "stub",
+            "_compiled": {
+                "when": {"fact": "f.last_memo", "op": "eq", "value": ""},
+                "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False},
+                "stop": True,
+            },
+        }
+    ]
+    app = create_app(StubRuleCompiler())
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        assert (await client.post("/decide", json=_start("S-EM", rules))).status_code == 200
+        # seq 2: TRANSFER with memo="" (empty string is PRESENT!)
+        await client.post(
+            "/decide",
+            json={
+                "session_id": "S-EM",
+                "seq": 2,
+                "type": "TRANSFER",
+                "ts": "2026-12-10T22:01:00+06:00",
+                "received_at": "2026-12-10T22:01:00+06:00",
+                "customer": _cust(),
+                "account_id": "A-1",
+                "amount": 1000,
+                "rail": "NPSB",
+                "device_id": "D-1",
+                "geo": "Dhaka",
+                "counterparty": {"account_id": "X-1", "bank": "EBL", "name": "A", "first_seen": None},
+                "memo": "",
+            },
+        )
+        # seq 3: f.last_memo MUST be "" (NOT None!) -> matches R-EMPTY-MEMO!
+        r3 = await client.post(
+            "/decide",
+            json={
+                "session_id": "S-EM",
+                "seq": 3,
+                "type": "TRANSFER",
+                "ts": "2026-12-10T22:02:00+06:00",
+                "received_at": "2026-12-10T22:02:00+06:00",
+                "customer": _cust(),
+                "account_id": "A-1",
+                "amount": 1000,
+                "rail": "NPSB",
+                "device_id": "D-1",
+                "geo": "Dhaka",
+                "counterparty": {"account_id": "X-1", "bank": "EBL", "name": "A", "first_seen": None},
+                "memo": None,
+            },
+        )
+        assert r3.json()["facts"]["f.last_memo"] == ""
+        assert r3.json()["decision"] == "HOLD"
